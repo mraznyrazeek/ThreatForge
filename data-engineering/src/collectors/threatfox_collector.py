@@ -1,10 +1,9 @@
 
 """
-ThreatForge - ThreatFox Intelligence Collector
-
 Responsibilities:
 - Load ThreatFox API configuration.
 - Retrieve recent threat intelligence indicators.
+- Retry transient network and API failures.
 - Validate the basic API response structure.
 - Print safe collection statistics.
 
@@ -13,9 +12,19 @@ Security:
 - Never print raw IOC values or response payloads.
 - Never expose API response bodies in error messages.
 - No PostgreSQL writes.
+
+Retry policy:
+- Maximum 3 total attempts.
+- Exponential backoff: 1 second, then 2 seconds.
+- Retry transient connection, timeout, chunked-response,
+  and selected HTTP server/rate-limit failures.
+- Do not retry authentication, configuration,
+  or malformed-response failures.
 """
 
 import os
+import time
+
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -25,6 +34,24 @@ from dotenv import load_dotenv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+MAX_ATTEMPTS = 3
+RETRY_BASE_SECONDS = 1
+REQUEST_TIMEOUT_SECONDS = 30
+
+RETRYABLE_HTTP_STATUSES = frozenset({
+    429,
+    500,
+    502,
+    503,
+    504,
+})
+
+RETRYABLE_REQUEST_EXCEPTIONS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
 
 
 def load_configuration() -> tuple[str, str]:
@@ -53,12 +80,28 @@ def load_configuration() -> tuple[str, str]:
     return api_key, api_url
 
 
+def log_retry(
+    attempt: int,
+    failure_category: str,
+    delay_seconds: int,
+) -> None:
+    """Log only safe retry metadata."""
+
+    print(
+        "ThreatFox transient failure: "
+        f"{failure_category}. "
+        f"Attempt {attempt}/{MAX_ATTEMPTS}. "
+        f"Retrying in {delay_seconds}s.",
+        flush=True,
+    )
+
+
 def fetch_recent_iocs(
     api_key: str,
     api_url: str,
     days: int = 1,
 ) -> dict[str, Any]:
-    """Retrieve recent IOC records from ThreatFox."""
+    """Retrieve recent IOCs with bounded transient-failure retries."""
 
     if not isinstance(days, int) or isinstance(days, bool) or days < 1:
         raise ValueError("days must be a positive integer")
@@ -74,22 +117,65 @@ def fetch_recent_iocs(
         "days": days,
     }
 
-    response = requests.post(
-        api_url,
-        headers=headers,
-        json=payload,
-        timeout=30,
-        allow_redirects=False,
-    )
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = requests.post(
+                api_url,
+                headers=headers,
+                json=payload,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False,
+            )
 
-    response.raise_for_status()
+            # Only retry selected transient HTTP statuses.
+            # Other HTTP failures, including authentication
+            # failures, must fail without retries.
+            if response.status_code in RETRYABLE_HTTP_STATUSES:
+                if attempt < MAX_ATTEMPTS:
+                    delay = RETRY_BASE_SECONDS * (2 ** (attempt - 1))
 
-    data = response.json()
+                    log_retry(
+                        attempt,
+                        f"HTTP_{response.status_code}",
+                        delay,
+                    )
 
-    if not isinstance(data, dict):
-        raise ValueError("Unexpected ThreatFox response structure")
+                    response.close()
+                    time.sleep(delay)
+                    continue
 
-    return data
+                response.raise_for_status()
+
+            response.raise_for_status()
+
+            # JSON parsing and schema failures are not
+            # retried because they are not necessarily
+            # transient network problems.
+            data = response.json()
+
+            if not isinstance(data, dict):
+                raise ValueError(
+                    "Unexpected ThreatFox response structure"
+                )
+
+            return data
+
+        except RETRYABLE_REQUEST_EXCEPTIONS as exc:
+            if attempt >= MAX_ATTEMPTS:
+                raise
+
+            delay = RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+
+            log_retry(
+                attempt,
+                type(exc).__name__,
+                delay,
+            )
+
+            time.sleep(delay)
+
+    # The final attempt either returns data or raises.
+    raise RuntimeError("ThreatFox retry loop ended unexpectedly")
 
 
 def print_response_summary(data: dict[str, Any]) -> None:
