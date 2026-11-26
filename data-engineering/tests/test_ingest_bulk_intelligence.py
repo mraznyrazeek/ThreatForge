@@ -159,7 +159,15 @@ def test_non_ok_response_rejected(monkeypatch):
         )
 
 
+
 def test_dry_run_never_connects_to_database(monkeypatch):
+    """
+    Ordinary bulk dry-runs must remain database-independent.
+
+    Incremental mode is explicitly disabled, preserving
+    the original first-N collection behavior.
+    """
+
     monkeypatch.setattr(
         bulk,
         "parse_arguments",
@@ -168,13 +176,31 @@ def test_dry_run_never_connects_to_database(monkeypatch):
             limit=100,
             days=7,
             execute=False,
+            incremental=False,
         ),
     )
+
+    def fake_collect_records(
+        *,
+        source,
+        limit,
+        days,
+        engine=None,
+        incremental=False,
+        selection_counts=None,
+    ):
+        assert source == "urlhaus"
+        assert limit == 100
+        assert days == 7
+        assert engine is None
+        assert incremental is False
+
+        return [{"id": "1"}], 1000
 
     monkeypatch.setattr(
         bulk,
         "collect_records",
-        lambda *args: ([{"id": "1"}], 1000),
+        fake_collect_records,
     )
 
     monkeypatch.setattr(
@@ -189,6 +215,20 @@ def test_dry_run_never_connects_to_database(monkeypatch):
             }),
         ),
     )
+
+    def unexpected_connection():
+        raise AssertionError(
+            "Ordinary dry run must not connect to PostgreSQL"
+        )
+
+    monkeypatch.setattr(
+        bulk,
+        "create_verified_engine",
+        unexpected_connection,
+    )
+
+    assert bulk.main() == 0
+
 
     def unexpected_connection():
         raise AssertionError(

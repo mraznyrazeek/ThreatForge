@@ -2,20 +2,27 @@
 """
 ThreatForge - Controlled Bulk Intelligence Ingestion
 
-Expands data collection from ThreatFox and URLhaus
-without modifying the existing scheduled pipelines.
+Supports ThreatFox and URLhaus intelligence ingestion.
 
 Features:
-- Select one intelligence source per invocation.
+- One intelligence source per invocation.
 - Dry-run by default.
 - Explicit --execute required for PostgreSQL writes.
 - Maximum 1,000 selected records per invocation.
-- Reuses tested normalization and persistence functions.
-- Preserves ingestion-run tracking and observation history.
-- Uses sanitized rejection tracking.
+- Optional database-aware incremental selection.
+- Unseen source records prioritized.
+- Older known source records periodically refreshed.
+- Reuses existing normalization and persistence.
+- Preserves ingestion-run and observation history.
 - No raw IOC values or credentials printed.
 
-Run from data-engineering.
+Incremental mode:
+    --incremental
+
+Incremental dry-run reads existing PostgreSQL state
+but does not write ingestion records.
+
+Automatic scheduled ingestion is not enabled here.
 """
 
 import argparse
@@ -23,6 +30,7 @@ import sys
 from pathlib import Path
 
 import requests
+from sqlalchemy.exc import SQLAlchemyError
 
 
 SRC_DIR = Path(__file__).resolve().parents[1]
@@ -61,6 +69,12 @@ from ingestion_run_service import (  # noqa: E402
     fail_ingestion_run,
 )
 
+from incremental_selection import (  # noqa: E402
+    get_source_record_id,
+    load_existing_run_ids,
+    select_incremental_records,
+)
+
 
 SOURCE_NAMES = {
     "threatfox": "ThreatFox",
@@ -95,6 +109,15 @@ def parse_arguments():
     )
 
     parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help=(
+            "Prioritize unseen records and refresh "
+            "older known records using PostgreSQL state"
+        ),
+    )
+
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Enable PostgreSQL writes",
@@ -111,12 +134,32 @@ def parse_arguments():
     return args
 
 
-def collect_records(source, limit, days):
+def collect_records(
+    source,
+    limit,
+    days,
+    *,
+    engine=None,
+    incremental=False,
+    selection_counts=None,
+):
     """
-    Collect available records and select a bounded batch.
+    Fetch source records and select a bounded batch.
 
-    The APIs may return more records than the selected limit.
-    Only the selected records are normalized or persisted.
+    Default mode preserves existing first-N selection.
+
+    Incremental mode:
+    - Requires an existing verified PostgreSQL engine.
+    - Reads existing source-record identifiers.
+    - Prioritizes unseen records.
+    - Refreshes older known records.
+    - Does not write or advance ingestion state.
+
+    Returns:
+        (selected_records, api_records_available)
+
+    The return contract remains compatible with existing
+    callers and bulk-ingestion tests.
     """
 
     if source == "threatfox":
@@ -154,10 +197,58 @@ def collect_records(source, limit, days):
     if not isinstance(records, list):
         raise ValueError("API response records must be a list")
 
-    selected = records[:limit]
+    if incremental:
+        if engine is None:
+            raise ValueError(
+                "Incremental selection requires a database engine"
+            )
+
+        existing_run_ids = load_existing_run_ids(
+            engine=engine,
+            source=source,
+            records=records,
+        )
+
+        selected = select_incremental_records(
+            source=source,
+            records=records,
+            limit=limit,
+            existing_run_ids=existing_run_ids,
+        )
+
+        if selection_counts is not None:
+            unseen_count = 0
+            known_count = 0
+            unidentified_count = 0
+
+            for record in selected:
+                record_id = get_source_record_id(
+                    source,
+                    record,
+                )
+
+                if record_id is None:
+                    unidentified_count += 1
+
+                elif record_id in existing_run_ids:
+                    known_count += 1
+
+                else:
+                    unseen_count += 1
+
+            selection_counts.update({
+                "unseen": unseen_count,
+                "known": known_count,
+                "unidentified": unidentified_count,
+            })
+
+    else:
+        selected = records[:limit]
 
     if any(not isinstance(item, dict) for item in selected):
-        raise ValueError("Selected records contain invalid objects")
+        raise ValueError(
+            "Selected records contain invalid objects"
+        )
 
     return selected, len(records)
 
@@ -169,6 +260,8 @@ def normalize_selected_records(
     source_id=None,
     run_id=None,
 ):
+    """Normalize records using existing source-specific logic."""
+
     arguments = {
         "engine": engine,
         "source_id": source_id,
@@ -193,12 +286,29 @@ def normalize_selected_records(
 def main():
     args = parse_arguments()
 
+    # getattr preserves compatibility with existing tests
+    # that construct argument namespaces manually.
+    incremental = getattr(
+        args,
+        "incremental",
+        False,
+    )
+
     source_name = SOURCE_NAMES[args.source]
 
     print("\n=== THREATFORGE BULK INGESTION ===")
     print(f"Source: {source_name}")
     print(f"Maximum selected records: {args.limit}")
     print(f"Mode: {'EXECUTE' if args.execute else 'DRY RUN'}")
+
+    print(
+        "Selection strategy: "
+        + (
+            "INCREMENTAL"
+            if incremental
+            else "FIRST_N"
+        )
+    )
 
     if args.source == "threatfox":
         print(f"ThreatFox lookback: {args.days} days")
@@ -214,9 +324,14 @@ def main():
     phase = "configuration"
 
     try:
-        if args.execute:
+        # Incremental dry-runs need read access to PostgreSQL.
+        # Ordinary dry-runs retain their original behavior.
+        if args.execute or incremental:
             engine = create_verified_engine()
 
+        # Database ingestion runs are created only when
+        # writes have been explicitly enabled.
+        if args.execute:
             started = start_ingestion_run(
                 engine=engine,
                 source_name=source_name,
@@ -231,10 +346,15 @@ def main():
 
         phase = "collection"
 
+        selection_counts = {}
+
         records, available = collect_records(
-            args.source,
-            args.limit,
-            args.days,
+            source=args.source,
+            limit=args.limit,
+            days=args.days,
+            engine=engine,
+            incremental=incremental,
+            selection_counts=selection_counts,
         )
 
         received = len(records)
@@ -243,14 +363,31 @@ def main():
         print(f"API records available: {available}")
         print(f"Selected for processing: {received}")
 
+        if incremental:
+            print("\n=== INCREMENTAL SELECTION ===")
+            print(
+                "Unseen records selected: "
+                f"{selection_counts['unseen']}"
+            )
+            print(
+                "Known records selected for refresh: "
+                f"{selection_counts['known']}"
+            )
+            print(
+                "Records requiring ID validation: "
+                f"{selection_counts['unidentified']}"
+            )
+
         phase = "normalization"
 
+        # Dry-run normalization never receives the engine,
+        # source ID, or run ID. It cannot write rejections.
         observations, counts = normalize_selected_records(
             source=args.source,
             records=records,
-            engine=engine,
-            source_id=source_id,
-            run_id=run_id,
+            engine=engine if args.execute else None,
+            source_id=source_id if args.execute else None,
+            run_id=run_id if args.execute else None,
         )
 
         normalized = counts["normalized"]
@@ -341,6 +478,22 @@ def main():
             engine,
             run_id,
             IngestionFailureCategory.API_FAILURE,
+            received,
+            normalized,
+            rejected,
+        )
+        return 1
+
+    except SQLAlchemyError as exc:
+        print(
+            "Bulk database operation failed: "
+            f"{type(exc).__name__}"
+        )
+
+        record_failed_run(
+            engine,
+            run_id,
+            IngestionFailureCategory.PERSISTENCE_FAILURE,
             received,
             normalized,
             rejected,
