@@ -112,12 +112,32 @@ def test_execute_requires_explicit_flag():
     assert command[-1] == "--execute"
 
 
-def test_successful_job(monkeypatch, isolated_runtime):
+
+def test_successful_job(monkeypatch, isolated_runtime, capsys):
+    """A successful job captures and safely reports both sources."""
+
     def fake_popen(command, **kwargs):
         assert "--execute" not in command
         assert kwargs["start_new_session"] is True
-        assert kwargs["stdout"] == subprocess.DEVNULL
+
+        # The scheduler must capture stdout in a writable
+        # temporary file rather than discard it.
+        output = kwargs["stdout"]
+        assert output.writable()
+
+        # Child stderr must still be discarded.
         assert kwargs["stderr"] == subprocess.DEVNULL
+
+        # Simulate the unified pipeline's safe summary.
+        output.write(
+            b"\n=== PIPELINE SUMMARY ===\n"
+            b"threatfox: success\n"
+            b"urlhaus: success\n"
+            b"\nSources attempted: 2\n"
+            b"Sources succeeded: 2\n"
+            b"Sources failed: 0\n"
+            b"Overall status: HEALTHY\n"
+        )
 
         return FakeProcess(returncode=0)
 
@@ -128,7 +148,16 @@ def test_successful_job(monkeypatch, isolated_runtime):
     )
 
     assert runner.run_job(make_args()) == 0
-    assert runner.LOCK_FILE.exists()
+
+    output = capsys.readouterr().out
+
+    assert "ThreatFox: SUCCESS" in output
+    assert "URLhaus: SUCCESS" in output
+    assert "Sources succeeded: 2" in output
+    assert "Sources failed: 0" in output
+    assert "Overall status: HEALTHY" in output
+    assert "Pipeline exit code: 0" in output
+
 
 
 def test_failed_child_process(monkeypatch, isolated_runtime):

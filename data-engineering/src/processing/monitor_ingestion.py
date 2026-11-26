@@ -1,19 +1,22 @@
 
 """
-ThreatForge - PostgreSQL Ingestion Monitoring
-
-Read-only operational monitoring.
-
+PostgreSQL Ingestion Monitoring
 Reports:
 - Observations stored per source.
 - Completed, failed and running ingestion jobs.
 - Recent ingestion-run outcomes.
+- Approved ingestion failure categories.
 - Potentially stale running jobs.
 
-Never displays IOC values or credentials.
+Security:
+- Never displays IOC values or credentials.
+- Never prints untrusted raw failure messages.
+- Displays only approved failure categories.
+- Uses a read-only PostgreSQL transaction.
 """
 
 import os
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,8 +28,18 @@ from sqlalchemy.engine import URL
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEVELOPMENT_DATABASE = "threatforge_db"
 
+APPROVED_FAILURE_CATEGORIES = frozenset({
+    "api_failure",
+    "normalization_failure",
+    "persistence_failure",
+    "configuration_failure",
+    "unexpected_failure",
+})
+
 
 def create_monitoring_engine():
+    """Create a database engine for operational monitoring."""
+
     load_dotenv(
         PROJECT_ROOT / ".env",
         override=True,
@@ -57,7 +70,25 @@ def create_monitoring_engine():
     )
 
 
+def safe_failure_category(value):
+    """
+    Return an approved diagnostic category.
+
+    Never return arbitrary database error text.
+    """
+
+    if (
+        isinstance(value, str)
+        and value in APPROVED_FAILURE_CATEGORIES
+    ):
+        return value
+
+    return "unclassified_failure"
+
+
 def monitor(engine):
+    """Display a read-only operational summary."""
+
     with engine.connect() as connection:
         connection.execute(
             text("SET TRANSACTION READ ONLY")
@@ -141,6 +172,7 @@ def monitor(engine):
                     r.records_rejected,
                     r.started_at,
                     r.completed_at,
+                    r.error_summary,
                     CASE
                         WHEN r.status = 'running'
                          AND r.started_at <
@@ -169,6 +201,15 @@ def monitor(engine):
                 f"normalized={row['records_normalized']} | "
                 f"rejected={row['records_rejected']}"
             )
+
+            if row["status"] == "failed":
+                category = safe_failure_category(
+                    row.get("error_summary")
+                )
+
+                print(
+                    f"  Failure category: {category}"
+                )
 
             if row["potentially_stale"]:
                 print(

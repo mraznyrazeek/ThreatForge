@@ -1,15 +1,15 @@
 
 """
-ThreatForge - Unified Threat Intelligence Pipeline
+Unified Threat Intelligence Pipeline
 
 Runs existing source-specific ingestion pipelines through
 one controlled entry point.
 
 - Dry-run by default.
 - Explicit --execute required for database writes.
-- Source isolation: one failure does not skip other sources.
-- Summary of each source's execution result.
-- No raw IOC values or credentials printed.
+- Source isolation: failure in one source does not prevent other sources from running.
+- Safe source-specific execution summaries.
+- No raw IOC values, API responses or credentials logged.
 """
 
 import argparse
@@ -26,6 +26,14 @@ SOURCE_SCRIPTS = {
 }
 
 MAX_BATCH_SIZE = 10
+
+SOURCE_TIMEOUT_SECONDS = 120
+
+FAILURE_CATEGORIES = {
+    "failed": "source_process_failure",
+    "timeout": "source_timeout",
+    "execution_error": "source_execution_error",
+}
 
 
 def parse_arguments():
@@ -71,7 +79,7 @@ def parse_arguments():
 
 
 def build_command(source, limit, days, execute):
-    """Build a controlled command for an existing pipeline."""
+    """Build a controlled source-specific command."""
 
     script_name = SOURCE_SCRIPTS[source]
     script_path = PROCESSING_DIR / script_name
@@ -93,7 +101,14 @@ def build_command(source, limit, days, execute):
 
 
 def run_source(source, limit, days, execute):
-    """Run one source without interrupting the other sources."""
+    """
+    Run a source with a bounded timeout.
+
+    Capture child output without displaying API payloads,
+    exceptions, credentials or IOC values.
+
+    Return only controlled execution metadata.
+    """
 
     command = build_command(
         source=source,
@@ -108,14 +123,16 @@ def run_source(source, limit, days, execute):
             check=False,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=SOURCE_TIMEOUT_SECONDS,
         )
+
     except subprocess.TimeoutExpired:
         return {
             "source": source,
             "status": "timeout",
             "return_code": 1,
         }
+
     except OSError:
         return {
             "source": source,
@@ -134,10 +151,71 @@ def run_source(source, limit, days, execute):
     }
 
 
+def get_failure_category(status):
+    """
+    Convert a known execution status into a safe category.
+
+    A nonzero subprocess exit does not establish the
+    root cause inside the ingestion script.
+    """
+
+    return FAILURE_CATEGORIES.get(status)
+
+
+def print_pipeline_summary(results):
+    """Print an operational summary without raw child output."""
+
+    print("\n=== PIPELINE SUMMARY ===", flush=True)
+
+    for result in results:
+        print(
+            f"{result['source']}: {result['status']}",
+            flush=True,
+        )
+
+        category = get_failure_category(result["status"])
+
+        if category is not None:
+            print(
+                f"  Failure category: {category}",
+                flush=True,
+            )
+
+    attempted = len(results)
+
+    succeeded = sum(
+        result["status"] == "success"
+        for result in results
+    )
+
+    failures = attempted - succeeded
+
+    if failures == 0:
+        overall_status = "HEALTHY"
+    elif succeeded > 0:
+        overall_status = "DEGRADED"
+    else:
+        overall_status = "FAILED"
+
+    print(f"\nSources attempted: {attempted}", flush=True)
+    print(f"Sources succeeded: {succeeded}", flush=True)
+    print(f"Sources failed: {failures}", flush=True)
+
+    print(
+        f"Overall status: {overall_status}",
+        flush=True,
+    )
+
+    return failures
+
+
 def main():
     args = parse_arguments()
 
-    print("\n=== THREATFORGE UNIFIED INGESTION ===")
+    print(
+        "\n=== THREATFORGE UNIFIED INGESTION ===",
+        flush=True,
+    )
 
     print(
         "Mode: "
@@ -145,18 +223,29 @@ def main():
             "EXECUTE - PostgreSQL writes enabled"
             if args.execute
             else "DRY RUN - No database writes"
-        )
+        ),
+        flush=True,
     )
 
     sources = list(dict.fromkeys(args.sources))
 
-    print(f"Sources: {', '.join(sources)}")
-    print(f"Maximum records per source: {args.limit}")
+    print(
+        f"Sources: {', '.join(sources)}",
+        flush=True,
+    )
+
+    print(
+        f"Maximum records per source: {args.limit}",
+        flush=True,
+    )
 
     results = []
 
     for source in sources:
-        print(f"\nRunning source: {source}")
+        print(
+            f"\nRunning source: {source}",
+            flush=True,
+        )
 
         result = run_source(
             source=source,
@@ -167,29 +256,29 @@ def main():
 
         results.append(result)
 
-        print(f"Status: {result['status']}")
-        print(f"Exit code: {result['return_code']}")
-
-    print("\n=== PIPELINE SUMMARY ===")
-
-    for result in results:
         print(
-            f"{result['source']}: {result['status']}"
+            f"Status: {result['status']}",
+            flush=True,
         )
 
-    failures = sum(
-        result["return_code"] != 0
-        for result in results
-    )
+        print(
+            f"Exit code: {result['return_code']}",
+            flush=True,
+        )
 
-    print(f"Sources attempted: {len(results)}")
-    print(f"Sources failed: {failures}")
+    failures = print_pipeline_summary(results)
 
     if failures:
-        print("Pipeline completed with source failures.")
+        print(
+            "Pipeline completed with source failures.",
+            flush=True,
+        )
         return 2
 
-    print("All selected pipelines completed successfully.")
+    print(
+        "All selected pipelines completed successfully.",
+        flush=True,
+    )
     return 0
 
 

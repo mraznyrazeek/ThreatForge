@@ -1,16 +1,16 @@
 
 """
-ThreatForge - Safe Scheduled Ingestion Runner
-
+Safe Scheduled Ingestion Runner
 Runs the unified ingestion pipeline as one scheduled job.
 
-Safety:
 - Dry-run by default.
 - Explicit --execute required for database writes.
 - Prevents overlapping scheduled jobs.
-- Runs child processes in an isolated process group.
+- Runs the orchestrator in an isolated process group.
 - Terminates the process group on timeout/interruption.
-- Never logs raw API responses, IOCs, or credentials.
+- Captures orchestrator output in a temporary file.
+- Prints only validated source-level status metadata.
+- Never forwards raw child output, IOCs, or credentials.
 - Does not automatically modify stale ingestion runs.
 
 Designed for macOS launchd.
@@ -19,9 +19,11 @@ Designed for macOS launchd.
 import argparse
 import fcntl
 import os
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +42,30 @@ LOCK_FILE = RUNTIME_DIR / "ingestion.lock"
 MAX_BATCH_SIZE = 10
 JOB_TIMEOUT_SECONDS = 300
 TERMINATION_GRACE_SECONDS = 10
+MAX_CAPTURE_BYTES = 16 * 1024
+
+EXPECTED_SOURCES = (
+    "threatfox",
+    "urlhaus",
+)
+
+SOURCE_LABELS = {
+    "threatfox": "ThreatFox",
+    "urlhaus": "URLhaus",
+}
+
+FAILURE_CATEGORIES = {
+    "failed": "source_process_failure",
+    "timeout": "source_timeout",
+    "execution_error": "source_execution_error",
+}
+
+SOURCE_RESULT_PATTERN = re.compile(
+    r"(threatfox|urlhaus): "
+    r"(success|failed|timeout|execution_error)"
+)
+
+SUMMARY_MARKER = "=== PIPELINE SUMMARY ==="
 
 
 class JobInterrupted(Exception):
@@ -87,6 +113,8 @@ def parse_arguments():
 
 
 def build_command(args):
+    """Build the controlled orchestrator command."""
+
     command = [
         sys.executable,
         str(ORCHESTRATOR),
@@ -102,13 +130,133 @@ def build_command(args):
     return command
 
 
+def print_safe_pipeline_summary(
+    captured_output: bytes,
+    return_code: int,
+) -> None:
+    """
+    Print validated source results only.
+
+    Never echo arbitrary orchestrator output.
+
+    A nonzero source exit code is classified as a
+    source-process failure unless a more specific
+    execution-level status is provided.
+
+    Missing, inconsistent, duplicate, or oversized
+    reports are treated as unavailable.
+    """
+
+    unavailable_message = (
+        "Source summary: unavailable "
+        "(missing or invalid pipeline report)"
+    )
+
+    if not isinstance(captured_output, bytes):
+        print(unavailable_message, flush=True)
+        return
+
+    if len(captured_output) > MAX_CAPTURE_BYTES:
+        print(unavailable_message, flush=True)
+        return
+
+    lines = captured_output.decode(
+        "utf-8",
+        errors="replace",
+    ).splitlines()
+
+    try:
+        marker_index = lines.index(SUMMARY_MARKER)
+    except ValueError:
+        print(unavailable_message, flush=True)
+        return
+
+    results = {}
+
+    for line in lines[marker_index + 1:]:
+        match = SOURCE_RESULT_PATTERN.fullmatch(line)
+
+        if match is None:
+            continue
+
+        source, status = match.groups()
+
+        if source in results:
+            print(unavailable_message, flush=True)
+            return
+
+        results[source] = status
+
+    if set(results) != set(EXPECTED_SOURCES):
+        print(unavailable_message, flush=True)
+        return
+
+    succeeded = sum(
+        status == "success"
+        for status in results.values()
+    )
+
+    failed = len(EXPECTED_SOURCES) - succeeded
+
+    # A reported all-success result must agree with
+    # the actual orchestrator process exit code.
+    if (return_code == 0) != (failed == 0):
+        print(unavailable_message, flush=True)
+        return
+
+    if failed == 0:
+        overall_status = "HEALTHY"
+    elif succeeded > 0:
+        overall_status = "DEGRADED"
+    else:
+        overall_status = "FAILED"
+
+    print(
+        "\n=== SCHEDULED SOURCE RESULTS ===",
+        flush=True,
+    )
+
+    for source in EXPECTED_SOURCES:
+        status = results[source]
+
+        print(
+            f"{SOURCE_LABELS[source]}: {status.upper()}",
+            flush=True,
+        )
+
+        category = FAILURE_CATEGORIES.get(status)
+
+        if category is not None:
+            print(
+                f"  Failure category: {category}",
+                flush=True,
+            )
+
+    print(
+        f"\nSources attempted: {len(EXPECTED_SOURCES)}",
+        flush=True,
+    )
+    print(
+        f"Sources succeeded: {succeeded}",
+        flush=True,
+    )
+    print(
+        f"Sources failed: {failed}",
+        flush=True,
+    )
+    print(
+        f"Overall status: {overall_status}",
+        flush=True,
+    )
+
+
 def terminate_process_group(process):
     """
-    Stop the orchestrator and its descendant processes.
+    Stop the orchestrator and its descendants.
 
-    Because the orchestrator starts in a new process
-    session, its child ingestion scripts inherit that
-    session unless they deliberately detach.
+    The orchestrator starts in a new process session.
+    Its child ingestion scripts inherit that session
+    unless they deliberately detach.
     """
 
     try:
@@ -123,7 +271,6 @@ def terminate_process_group(process):
     except subprocess.TimeoutExpired:
         pass
 
-    # Terminate any remaining members of the same group.
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -140,7 +287,10 @@ def execute_pipeline(command):
     """
     Execute the pipeline with a process-group boundary.
 
-    Return a safe status and exit code.
+    Preserve the existing (status, exit_code) result.
+
+    Capture stdout temporarily and emit only validated
+    source metadata after the process has exited.
     """
 
     previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -159,27 +309,42 @@ def execute_pipeline(command):
             interruption_handler,
         )
 
-        process = subprocess.Popen(
-            command,
-            cwd=DATA_ENGINEERING_DIR,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-
-        try:
-            return_code = process.wait(
-                timeout=JOB_TIMEOUT_SECONDS
+        # The temporary file is automatically closed.
+        # No raw orchestrator output is placed in
+        # persistent scheduler logs.
+        with tempfile.TemporaryFile(mode="w+b") as output:
+            process = subprocess.Popen(
+                command,
+                cwd=DATA_ENGINEERING_DIR,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
 
-        except subprocess.TimeoutExpired:
-            terminate_process_group(process)
-            return "timeout", 1
+            try:
+                return_code = process.wait(
+                    timeout=JOB_TIMEOUT_SECONDS
+                )
 
-        if return_code == 0:
-            return "success", 0
+            except subprocess.TimeoutExpired:
+                terminate_process_group(process)
+                return "timeout", 1
 
-        return "failed", return_code
+            output.seek(0)
+
+            captured_output = output.read(
+                MAX_CAPTURE_BYTES + 1
+            )
+
+            print_safe_pipeline_summary(
+                captured_output,
+                return_code,
+            )
+
+            if return_code == 0:
+                return "success", 0
+
+            return "failed", return_code
 
     except JobInterrupted:
         if process is not None:
