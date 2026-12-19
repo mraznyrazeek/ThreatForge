@@ -1,16 +1,24 @@
 
 """
-Safe Scheduled Ingestion Runner
-Runs the unified ingestion pipeline as one scheduled job.
+ThreatForge - Safe Scheduled Ingestion Runner
 
+Runs the unified threat intelligence pipeline as a
+controlled macOS scheduled job.
+
+Supported strategies:
+- Legacy batch ingestion (default).
+- Incremental bulk ingestion (--incremental-bulk).
+
+Safety:
 - Dry-run by default.
-- Explicit --execute required for database writes.
+- Explicit --execute required for PostgreSQL writes.
 - Prevents overlapping scheduled jobs.
 - Runs the orchestrator in an isolated process group.
-- Terminates the process group on timeout/interruption.
-- Captures orchestrator output in a temporary file.
-- Prints only validated source-level status metadata.
-- Never forwards raw child output, IOCs, or credentials.
+- Terminates process groups on timeout/interruption.
+- Captures output temporarily.
+- Reports only validated source-level metadata.
+- Never forwards raw IOC values, API responses,
+  credentials, or untrusted exception messages.
 - Does not automatically modify stale ingestion runs.
 
 Designed for macOS launchd.
@@ -40,6 +48,8 @@ RUNTIME_DIR = DATA_ENGINEERING_DIR / ".runtime"
 LOCK_FILE = RUNTIME_DIR / "ingestion.lock"
 
 MAX_BATCH_SIZE = 10
+MAX_BULK_SIZE = 1000
+
 JOB_TIMEOUT_SECONDS = 300
 TERMINATION_GRACE_SECONDS = 10
 MAX_CAPTURE_BYTES = 16 * 1024
@@ -73,12 +83,16 @@ class JobInterrupted(Exception):
 
 
 def utc_now() -> str:
+    """Return the current UTC time."""
+
     return datetime.now(timezone.utc).isoformat(
         timespec="seconds"
     )
 
 
 def parse_arguments():
+    """Parse and validate scheduled ingestion arguments."""
+
     parser = argparse.ArgumentParser(
         description="Run scheduled ThreatForge ingestion"
     )
@@ -96,6 +110,15 @@ def parse_arguments():
     )
 
     parser.add_argument(
+        "--incremental-bulk",
+        action="store_true",
+        help=(
+            "Enable database-aware incremental bulk "
+            "selection through the unified pipeline"
+        ),
+    )
+
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Enable PostgreSQL writes",
@@ -103,17 +126,40 @@ def parse_arguments():
 
     args = parser.parse_args()
 
-    if not 1 <= args.limit <= MAX_BATCH_SIZE:
-        parser.error("--limit must be between 1 and 10")
+    maximum = (
+        MAX_BULK_SIZE
+        if args.incremental_bulk
+        else MAX_BATCH_SIZE
+    )
+
+    if not 1 <= args.limit <= maximum:
+        parser.error(
+            f"--limit must be between 1 and {maximum}"
+        )
 
     if args.days < 1:
         parser.error("--days must be at least 1")
+
+    if args.incremental_bulk and args.days > 7:
+        parser.error(
+            "Incremental bulk mode requires --days 1-7"
+        )
 
     return args
 
 
 def build_command(args):
-    """Build the controlled orchestrator command."""
+    """
+    Build the approved unified pipeline command.
+
+    Existing legacy commands remain unchanged.
+
+    Incremental bulk mode is explicitly enabled
+    using --incremental-bulk.
+
+    PostgreSQL writes remain separately guarded
+    by --execute.
+    """
 
     command = [
         sys.executable,
@@ -123,6 +169,9 @@ def build_command(args):
         "--days",
         str(args.days),
     ]
+
+    if getattr(args, "incremental_bulk", False):
+        command.append("--incremental-bulk")
 
     if args.execute:
         command.append("--execute")
@@ -138,10 +187,6 @@ def print_safe_pipeline_summary(
     Print validated source results only.
 
     Never echo arbitrary orchestrator output.
-
-    A nonzero source exit code is classified as a
-    source-process failure unless a more specific
-    execution-level status is provided.
 
     Missing, inconsistent, duplicate, or oversized
     reports are treated as unavailable.
@@ -198,8 +243,6 @@ def print_safe_pipeline_summary(
 
     failed = len(EXPECTED_SOURCES) - succeeded
 
-    # A reported all-success result must agree with
-    # the actual orchestrator process exit code.
     if (return_code == 0) != (failed == 0):
         print(unavailable_message, flush=True)
         return
@@ -252,7 +295,7 @@ def print_safe_pipeline_summary(
 
 def terminate_process_group(process):
     """
-    Stop the orchestrator and its descendants.
+    Stop the orchestrator and descendant processes.
 
     The orchestrator starts in a new process session.
     Its child ingestion scripts inherit that session
@@ -280,6 +323,8 @@ def terminate_process_group(process):
 
 
 def interruption_handler(signum, frame):
+    """Interrupt the active scheduled job."""
+
     raise JobInterrupted()
 
 
@@ -287,10 +332,10 @@ def execute_pipeline(command):
     """
     Execute the pipeline with a process-group boundary.
 
-    Preserve the existing (status, exit_code) result.
+    Preserve the existing (status, exit_code) contract.
 
-    Capture stdout temporarily and emit only validated
-    source metadata after the process has exited.
+    Capture stdout temporarily, then emit only validated
+    source metadata after the process has finished.
     """
 
     previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -309,9 +354,6 @@ def execute_pipeline(command):
             interruption_handler,
         )
 
-        # The temporary file is automatically closed.
-        # No raw orchestrator output is placed in
-        # persistent scheduler logs.
         with tempfile.TemporaryFile(mode="w+b") as output:
             process = subprocess.Popen(
                 command,
@@ -371,7 +413,7 @@ def execute_pipeline(command):
 
 
 def run_job(args) -> int:
-    """Run one controlled and non-overlapping job."""
+    """Run one controlled, non-overlapping scheduled job."""
 
     RUNTIME_DIR.mkdir(
         parents=True,
@@ -410,6 +452,20 @@ def run_job(args) -> int:
                     "EXECUTE"
                     if args.execute
                     else "DRY RUN"
+                ),
+                flush=True,
+            )
+
+            print(
+                "Pipeline strategy: "
+                + (
+                    "INCREMENTAL BULK"
+                    if getattr(
+                        args,
+                        "incremental_bulk",
+                        False,
+                    )
+                    else "LEGACY BATCH"
                 ),
                 flush=True,
             )

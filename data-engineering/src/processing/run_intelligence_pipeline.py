@@ -1,20 +1,30 @@
 
 """
-Unified Threat Intelligence Pipeline
+ThreatForge - Unified Threat Intelligence Pipeline
 
-Runs existing source-specific ingestion pipelines through
-one controlled entry point.
+Runs ThreatFox and URLhaus ingestion through a controlled
+orchestration entry point.
 
+Execution modes:
+- Legacy batch mode (default).
+- Incremental bulk mode (--incremental-bulk).
+
+Safety:
 - Dry-run by default.
 - Explicit --execute required for database writes.
-- Source isolation: failure in one source does not prevent other sources from running.
-- Safe source-specific execution summaries.
-- No raw IOC values, API responses or credentials logged.
+- Source isolation: one failure does not skip another.
+- Bounded source execution timeout.
+- Sanitized source-level execution reporting.
+- No raw IOC values, API responses or secrets logged.
+
+The existing macOS scheduler remains in dry-run mode
+until explicitly reconfigured.
 """
 
 import argparse
 import subprocess
 import sys
+
 from pathlib import Path
 
 
@@ -25,7 +35,10 @@ SOURCE_SCRIPTS = {
     "urlhaus": "ingest_urlhaus_batch.py",
 }
 
+BULK_SCRIPT = "ingest_bulk_intelligence.py"
+
 MAX_BATCH_SIZE = 10
+MAX_BULK_SIZE = 1000
 
 SOURCE_TIMEOUT_SECONDS = 120
 
@@ -37,6 +50,8 @@ FAILURE_CATEGORIES = {
 
 
 def parse_arguments():
+    """Parse the unified pipeline's execution options."""
+
     parser = argparse.ArgumentParser(
         description="Run ThreatForge intelligence pipelines"
     )
@@ -62,37 +77,94 @@ def parse_arguments():
     )
 
     parser.add_argument(
+        "--incremental-bulk",
+        action="store_true",
+        help=(
+            "Use database-aware incremental bulk ingestion "
+            "instead of the legacy batch pipelines"
+        ),
+    )
+
+    parser.add_argument(
         "--execute",
         action="store_true",
-        help="Enable database writes",
+        help="Enable PostgreSQL writes",
     )
 
     args = parser.parse_args()
 
-    if not 1 <= args.limit <= MAX_BATCH_SIZE:
-        parser.error("--limit must be between 1 and 10")
+    maximum = (
+        MAX_BULK_SIZE
+        if args.incremental_bulk
+        else MAX_BATCH_SIZE
+    )
+
+    if not 1 <= args.limit <= maximum:
+        parser.error(
+            f"--limit must be between 1 and {maximum}"
+        )
 
     if args.days < 1:
         parser.error("--days must be at least 1")
 
+    if args.incremental_bulk and args.days > 7:
+        parser.error(
+            "Incremental bulk mode supports --days 1-7"
+        )
+
     return args
 
 
-def build_command(source, limit, days, execute):
-    """Build a controlled source-specific command."""
+def build_command(
+    source,
+    limit,
+    days,
+    execute,
+    *,
+    incremental_bulk=False,
+):
+    """
+    Build an approved source command.
 
-    script_name = SOURCE_SCRIPTS[source]
-    script_path = PROCESSING_DIR / script_name
+    Legacy mode preserves existing batch commands.
 
-    command = [
-        sys.executable,
-        str(script_path),
-        "--limit",
-        str(limit),
-    ]
+    Incremental bulk mode uses the tested bulk ingestion
+    engine, selecting records using PostgreSQL state.
+    """
+
+    if source not in SOURCE_SCRIPTS:
+        raise ValueError("Unsupported intelligence source")
+
+    if incremental_bulk:
+        script_path = PROCESSING_DIR / BULK_SCRIPT
+
+        command = [
+            sys.executable,
+            str(script_path),
+            "--source",
+            source,
+            "--limit",
+            str(limit),
+            "--incremental",
+        ]
+
+    else:
+        script_path = (
+            PROCESSING_DIR / SOURCE_SCRIPTS[source]
+        )
+
+        command = [
+            sys.executable,
+            str(script_path),
+            "--limit",
+            str(limit),
+        ]
 
     if source == "threatfox":
-        command.extend(["--days", str(days)])
+        command.extend([
+            "--days",
+            str(days),
+        ])
 
     if execute:
         command.append("--execute")
@@ -100,14 +172,20 @@ def build_command(source, limit, days, execute):
     return command
 
 
-def run_source(source, limit, days, execute):
+def run_source(
+    source,
+    limit,
+    days,
+    execute,
+    *,
+    incremental_bulk=False,
+):
     """
-    Run a source with a bounded timeout.
+    Run one intelligence source with a bounded timeout.
 
-    Capture child output without displaying API payloads,
-    exceptions, credentials or IOC values.
+    Child output is captured but not forwarded.
 
-    Return only controlled execution metadata.
+    Only controlled execution metadata is returned.
     """
 
     command = build_command(
@@ -115,6 +193,7 @@ def run_source(source, limit, days, execute):
         limit=limit,
         days=days,
         execute=execute,
+        incremental_bulk=incremental_bulk,
     )
 
     try:
@@ -152,18 +231,13 @@ def run_source(source, limit, days, execute):
 
 
 def get_failure_category(status):
-    """
-    Convert a known execution status into a safe category.
-
-    A nonzero subprocess exit does not establish the
-    root cause inside the ingestion script.
-    """
+    """Map execution status to safe diagnostic metadata."""
 
     return FAILURE_CATEGORIES.get(status)
 
 
 def print_pipeline_summary(results):
-    """Print an operational summary without raw child output."""
+    """Report source outcomes without raw subprocess output."""
 
     print("\n=== PIPELINE SUMMARY ===", flush=True)
 
@@ -173,7 +247,9 @@ def print_pipeline_summary(results):
             flush=True,
         )
 
-        category = get_failure_category(result["status"])
+        category = get_failure_category(
+            result["status"]
+        )
 
         if category is not None:
             print(
@@ -192,15 +268,23 @@ def print_pipeline_summary(results):
 
     if failures == 0:
         overall_status = "HEALTHY"
-    elif succeeded > 0:
+    elif succeeded:
         overall_status = "DEGRADED"
     else:
         overall_status = "FAILED"
 
-    print(f"\nSources attempted: {attempted}", flush=True)
-    print(f"Sources succeeded: {succeeded}", flush=True)
-    print(f"Sources failed: {failures}", flush=True)
-
+    print(
+        f"\nSources attempted: {attempted}",
+        flush=True,
+    )
+    print(
+        f"Sources succeeded: {succeeded}",
+        flush=True,
+    )
+    print(
+        f"Sources failed: {failures}",
+        flush=True,
+    )
     print(
         f"Overall status: {overall_status}",
         flush=True,
@@ -211,6 +295,12 @@ def print_pipeline_summary(results):
 
 def main():
     args = parse_arguments()
+
+    incremental_bulk = getattr(
+        args,
+        "incremental_bulk",
+        False,
+    )
 
     print(
         "\n=== THREATFORGE UNIFIED INGESTION ===",
@@ -227,7 +317,19 @@ def main():
         flush=True,
     )
 
-    sources = list(dict.fromkeys(args.sources))
+    print(
+        "Pipeline strategy: "
+        + (
+            "INCREMENTAL BULK"
+            if incremental_bulk
+            else "LEGACY BATCH"
+        ),
+        flush=True,
+    )
+
+    sources = list(
+        dict.fromkeys(args.sources)
+    )
 
     print(
         f"Sources: {', '.join(sources)}",
@@ -247,12 +349,19 @@ def main():
             flush=True,
         )
 
-        result = run_source(
-            source=source,
-            limit=args.limit,
-            days=args.days,
-            execute=args.execute,
-        )
+        arguments = {
+            "source": source,
+            "limit": args.limit,
+            "days": args.days,
+            "execute": args.execute,
+        }
+
+        # Preserve the existing run_source call contract
+        # for legacy mode and its regression tests.
+        if incremental_bulk:
+            arguments["incremental_bulk"] = True
+
+        result = run_source(**arguments)
 
         results.append(result)
 
@@ -260,7 +369,6 @@ def main():
             f"Status: {result['status']}",
             flush=True,
         )
-
         print(
             f"Exit code: {result['return_code']}",
             flush=True,
@@ -279,6 +387,7 @@ def main():
         "All selected pipelines completed successfully.",
         flush=True,
     )
+
     return 0
 
 
