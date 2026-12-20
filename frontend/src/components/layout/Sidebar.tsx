@@ -34,6 +34,14 @@ const navigation: NavigationItem[] = [
     path: '/analytics',
     icon: '▥',
   },
+
+  {
+    id: 'ingestion',
+    label: 'Ingestion Health',
+    path: '/operations/ingestion',
+    icon: '◉',
+  },
+
 ]
 
 export function Sidebar({

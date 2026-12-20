@@ -11,10 +11,12 @@ interface HeaderProps {
 }
 
 const PAGE_PATHS: Record<AppPage, string> = {
-  overview: '~/dashboard',
-  indicators: '~/intelligence',
-  analytics: '~/analytics',
+  overview: '/dashboard',
+  indicators: '/intelligence',
+  analytics: '/analytics',
+  ingestion: '/operations/ingestion',
 }
+
 
 export function Header({
   activePage,

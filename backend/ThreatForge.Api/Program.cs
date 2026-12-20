@@ -45,6 +45,10 @@ builder.Services.AddScoped<
     ICrossSourceCorrelationService,
     CrossSourceCorrelationService>();
 
+builder.Services.AddScoped<
+    IIngestionHealthService,
+    IngestionHealthService>();
+
 // --------------------------------------------------
 // Keycloak JWT configuration
 // --------------------------------------------------

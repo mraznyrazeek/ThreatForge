@@ -17,19 +17,29 @@ const AnalyticsPage = lazy(async () => {
   }
 })
 
-function AnalyticsLoading() {
+const IngestionHealthPage = lazy(async () => {
+  const module = await import(
+    './features/ingestion/IngestionHealthPage'
+  )
+
+  return {
+    default: module.IngestionHealthPage,
+  }
+})
+
+function PageLoading({ label }: { label: string }) {
   return (
     <div
       role="status"
-      className="flex min-h-[280px] items-center justify-center gap-3 rounded-lg border border-[#30343F] bg-[#191C24]"
+      className="flex min-h-[280px] items-center justify-center gap-3 rounded-lg border border-[#305147] bg-[#101A1D]"
     >
       <span
         aria-hidden="true"
-        className="h-5 w-5 animate-spin rounded-full border-2 border-[#514562] border-t-[#B6A0EF]"
+        className="h-5 w-5 animate-spin rounded-full border-2 border-[#31594C] border-t-[#51E9B5]"
       />
 
-      <span className="font-mono text-xs text-[#A7A2B8]">
-        Loading threat analytics...
+      <span className="font-mono text-xs text-[#9EDAC1]">
+        {label}
       </span>
     </div>
   )
@@ -53,8 +63,22 @@ function App() {
       )}
 
       {activePage === 'analytics' && (
-        <Suspense fallback={<AnalyticsLoading />}>
+        <Suspense
+          fallback={
+            <PageLoading label="Loading threat analytics..." />
+          }
+        >
           <AnalyticsPage />
+        </Suspense>
+      )}
+
+      {activePage === 'ingestion' && (
+        <Suspense
+          fallback={
+            <PageLoading label="Loading ingestion health..." />
+          }
+        >
+          <IngestionHealthPage />
         </Suspense>
       )}
     </AppLayout>
