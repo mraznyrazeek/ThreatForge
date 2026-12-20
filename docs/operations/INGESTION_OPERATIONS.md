@@ -111,12 +111,11 @@ Local configuration:
 
 ~/Library/LaunchAgents/com.threatforge.ingestion.plist
 
-Configured interval: 21600 seconds (6 hours)
+Current schedule: 00:00, 06:00, 12:00 and 18:00 (Mac local time), using StartCalendarInterval.
 
-Current automatic execution mode: DRY RUN
+Current automatic execution mode: EXECUTE (PostgreSQL writes enabled).
 
-Recurring unattended PostgreSQL writes are not
-currently enabled.
+The first unattended calendar-triggered PostgreSQL ingestion succeeded on December 21, 2026. Long-term recurrence and sleep recovery remain unverified.
 
 Check scheduler status:
 
@@ -182,7 +181,8 @@ Run all tests against the dedicated test database:
 DB_NAME=threatforge_test_db \
 python -m pytest tests/ -q -W error
 
-Last verified result: 166 tests passed.
+Historical M5 checkpoint: 166 tests passed.
+Later M9 checkpoint: 317 Python tests passed (historical result; rerun for current verification).
 
 The test database must remain isolated from
 live development intelligence.
@@ -219,7 +219,7 @@ not live operational guarantees.
 - Intelligence confidence and provider-specific data
   semantics require review before analytical ranking.
 
-## 11. Next milestone
+## 11. Historical next milestone (November 2026)
 
 M6 — Threat Intelligence Analytics
 
