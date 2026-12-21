@@ -504,3 +504,112 @@ class RejectedRecord(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+# ---------------------------------------------------------
+# M10.1 — Vulnerability Intelligence Foundation
+# ---------------------------------------------------------
+
+class Vulnerability(Base):
+    """Canonical CVE record shared by enrichment providers."""
+
+    __tablename__ = "vulnerabilities"
+
+    __table_args__ = (
+        UniqueConstraint("cve_id", name="uq_vulnerabilities_cve_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, Identity(), primary_key=True
+    )
+    cve_id: Mapped[str] = mapped_column(
+        String(64), nullable=False
+    )
+    description: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    modified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
+class VulnerabilitySourceRecord(Base):
+    """Normalized provider evidence for a specific CVE."""
+
+    __tablename__ = "vulnerability_source_records"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "source_id", "vulnerability_id",
+            name="uq_vulnerability_source",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, Identity(), primary_key=True
+    )
+    vulnerability_id: Mapped[int] = mapped_column(
+        ForeignKey("vulnerabilities.id"),
+        nullable=False,
+        index=True,
+    )
+    source_id: Mapped[int] = mapped_column(
+        ForeignKey("intelligence_sources.id"),
+        nullable=False,
+        index=True,
+    )
+    normalized_data: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
+class VulnerabilityHistory(Base):
+    """Versioned snapshots of provider-specific CVE evidence."""
+
+    __tablename__ = "vulnerability_history"
+
+    __table_args__ = (
+        Index(
+            "ix_vulnerability_history_recorded",
+            "source_record_id", "recorded_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, Identity(), primary_key=True
+    )
+    source_record_id: Mapped[int] = mapped_column(
+        ForeignKey("vulnerability_source_records.id"),
+        nullable=False,
+    )
+    snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
